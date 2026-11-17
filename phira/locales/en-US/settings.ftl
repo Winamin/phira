@@ -9,6 +9,9 @@ about = Info
 
 item-lang = Language
 item-fullscreen = Fullscreen Mode
+item-compatibility-rendering = Compatibility Rendering
+item-compatibility-rendering-sub = If you encounter rendering issues, try enabling compatibility mode.
+item-compatibility-rendering-restart = Takes effect after restarting.
 item-offline = Offline Mode
 item-offline-sub = Disable all online functionality.
 item-offline-sub-hykb = Skip online charts and leaderboards; scores are not uploaded.

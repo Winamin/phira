@@ -9,6 +9,9 @@ about = 关于
 
 item-lang = 语言
 item-fullscreen = 全屏模式
+item-compatibility-rendering = 兼容性渲染
+item-compatibility-rendering-sub = 若出现渲染问题，请尝试开启兼容模式
+item-compatibility-rendering-restart = 重启后生效
 item-offline = 离线模式
 item-offline-sub = 在离线模式下将不能上传成绩
 item-offline-sub-hykb = 不加载在线谱面与排行榜，也不上传成绩

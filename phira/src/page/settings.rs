@@ -409,6 +409,8 @@ struct GeneralList {
 
     #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
     fullscreen_btn: DRectButton,
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+    compatibility_rendering_btn: DRectButton,
 
     cache_btn: DRectButton,
     // On regular builds offline mode also skips the online session restore.
@@ -448,6 +450,8 @@ impl GeneralList {
 
             #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
             fullscreen_btn: DRectButton::new(),
+            #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+            compatibility_rendering_btn: DRectButton::new(),
 
             cache_btn: DRectButton::new(),
             offline_btn: DRectButton::new(),
@@ -514,6 +518,14 @@ impl GeneralList {
             return Ok(Some(true));
         }
 
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+        if self.compatibility_rendering_btn.touch(touch, t) {
+            config.compatibility_rendering ^= true;
+            // Persist the startup choice before inviting the player to restart.
+            save_data()?;
+            show_message(tl!("item-compatibility-rendering-restart")).ok();
+            return Ok(Some(false));
+        }
 
         if self.cache_btn.touch(touch, t) {
             fs::remove_dir_all(dir::cache()?)?;
@@ -630,6 +642,11 @@ impl GeneralList {
             render_switch(ui, rr, t, &mut self.fullscreen_btn, config.fullscreen_mode);
         }
 
+        #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+        item! {
+            render_title(ui, tl!("item-compatibility-rendering"), Some(tl!("item-compatibility-rendering-sub")));
+            render_switch(ui, rr, t, &mut self.compatibility_rendering_btn, config.compatibility_rendering);
+        }
 
         // HYKB builds still restore the session and run the anti-addiction
         // check while offline, so their subtitle must not claim that all

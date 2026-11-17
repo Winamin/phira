@@ -48,6 +48,7 @@ macroquad = { workspace = true, default-features = false }
 miniquad = { workspace = true }
 miniz_oxide = "0.9.1"
 nalgebra = { workspace = true }
+num_cpus = { workspace = true }
 obfstr = "0.4.4"
 once_cell = { workspace = true }
 ordered-float = "5.1.0"
@@ -56,6 +57,7 @@ prpr-auto-offset = { workspace = true }
 prpr-avc = { workspace = true, optional = true }
 prpr-l10n = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

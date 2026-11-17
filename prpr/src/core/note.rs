@@ -5,6 +5,8 @@ pub use crate::{
     parse::RPE_HEIGHT,
 };
 use macroquad::prelude::*;
+use crate::ext::SafeTexture;
+use std::{cell::RefCell, ops::Deref};
 
 const HOLD_PARTICLE_INTERVAL: f64 = 0.15;
 const FADEOUT_TIME: f64 = 0.16;
@@ -56,8 +58,73 @@ pub struct RenderConfig<'a> {
     pub incline_sin: f32,
 }
 
+/// Immutable chart values needed by CPU note preparation. GPU and audio
+/// resources stay on the main thread; texture handles are only read here.
+pub(crate) struct RenderPack<'a> {
+    pub info: &'a super::ResPackInfo,
+    pub note_style: &'a super::NoteStyle,
+    pub note_style_mh: &'a super::NoteStyle,
+}
+
+pub(crate) struct RenderFrame<'a> {
+    pub time: f64,
+    pub config: &'a crate::config::Config,
+    pub info: &'a crate::info::ChartInfo,
+    pub res_pack: RenderPack<'a>,
+    pub aspect_ratio: f32,
+    pub note_width: f32,
+    pub alpha: f32,
+    pub judge_line_color: Color,
+}
+
+impl<'a> RenderFrame<'a> {
+    pub fn new(res: &'a Resource) -> Self {
+        Self {
+            time: res.time,
+            config: &res.config,
+            info: &res.info,
+            res_pack: RenderPack {
+                info: &res.res_pack.info,
+                note_style: &res.res_pack.note_style,
+                note_style_mh: &res.res_pack.note_style_mh,
+            },
+            aspect_ratio: res.aspect_ratio,
+            note_width: res.note_width,
+            alpha: res.alpha,
+            judge_line_color: res.judge_line_color,
+        }
+    }
+}
+
+pub(crate) struct NoteRenderContext<'a, 'b> {
+    pub frame: &'a RenderFrame<'b>,
+    pub model_stack: Vec<Matrix>,
+    pub note_buffer: &'a RefCell<super::resource::NoteBuffer>,
+}
+
+impl<'a, 'b> Deref for NoteRenderContext<'a, 'b> {
+    type Target = RenderFrame<'b>;
+
+    fn deref(&self) -> &Self::Target {
+        self.frame
+    }
+}
+
+impl NoteRenderContext<'_, '_> {
+    pub fn world_to_screen(&self, pt: Point) -> Point {
+        self.model_stack.last().unwrap().transform_point(&pt)
+    }
+
+    pub fn with_model(&mut self, model: Matrix, f: impl FnOnce(&mut Self)) {
+        let model = self.model_stack.last().unwrap() * model;
+        self.model_stack.push(model);
+        f(self);
+        self.model_stack.pop();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_tex(res: &Resource, texture: Texture2D, order: i8, x: f32, y: f32, color: Color, mut params: DrawTextureParams, clip: bool) {
+fn draw_tex(res: &NoteRenderContext, texture: &SafeTexture, order: i8, x: f32, y: f32, color: Color, mut params: DrawTextureParams, clip: bool) {
     let Vec2 { x: w, y: h } = params.dest_size.unwrap();
     if h < 0. {
         return;
@@ -79,7 +146,7 @@ fn draw_tex(res: &Resource, texture: Texture2D, order: i8, x: f32, y: f32, color
     params.flip_y = true;
     draw_tex_pts(res, texture, order, p, color, params);
 }
-fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], color: Color, params: DrawTextureParams) {
+fn draw_tex_pts(res: &NoteRenderContext, texture: &SafeTexture, order: i8, p: [Point; 4], color: Color, params: DrawTextureParams) {
     let mut p = p.map(|it| res.world_to_screen(it));
     if p[0].x.min(p[1].x.min(p[2].x.min(p[3].x))) > 1.
         || p[0].x.max(p[1].x.max(p[2].x.max(p[3].x))) < -1.
@@ -108,10 +175,10 @@ fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], co
     ];
     res.note_buffer
         .borrow_mut()
-        .push((order, texture.raw_miniquad_texture_handle().gl_internal_id()), vertices);
+        .push((order, texture.batch_key()), texture.raw_miniquad_id(), vertices);
 }
 
-fn draw_center(res: &Resource, tex: Texture2D, order: i8, scale: f32, color: Color) {
+fn draw_center(res: &NoteRenderContext, tex: &SafeTexture, order: i8, scale: f32, color: Color) {
     let hf = vec2(scale, tex.height() * scale / tex.width());
     draw_tex(
         res,
@@ -140,6 +207,10 @@ impl Note {
 
     pub fn update(&mut self, res: &mut Resource, parent_rot: f32, parent_tr: &Matrix, ctrl_obj: &mut CtrlObject, line_height: f64) {
         self.object.set_time(res.time);
+        self.update_effects(res, parent_rot, parent_tr, ctrl_obj, line_height);
+    }
+
+    pub(crate) fn update_effects(&mut self, res: &mut Resource, parent_rot: f32, parent_tr: &Matrix, ctrl_obj: &mut CtrlObject, line_height: f64) {
         if let Some(color) = if let JudgeStatus::Hold(perfect, at, ..) = &mut self.judge {
             if res.time > *at {
                 *at += HOLD_PARTICLE_INTERVAL / res.config.speed as f64;
@@ -173,8 +244,12 @@ impl Note {
     }
 
     pub fn now_transform(&self, res: &Resource, ctrl_obj: &CtrlObject, base: f32, incline_sin: f32) -> Matrix {
-        let incline_val = 1. - incline_sin * (base * res.aspect_ratio + self.object.translation.1.now()) * RPE_HEIGHT / 2. / 360.;
-        let mut tr = self.object.now_translation(res);
+        self.render_transform(res.aspect_ratio, res.info.note_uniform_scale, ctrl_obj, base, incline_sin)
+    }
+
+    fn render_transform(&self, aspect_ratio: f32, note_uniform_scale: bool, ctrl_obj: &CtrlObject, base: f32, incline_sin: f32) -> Matrix {
+        let incline_val = 1. - incline_sin * (base * aspect_ratio + self.object.translation.1.now()) * RPE_HEIGHT / 2. / 360.;
+        let mut tr = self.object.now_translation_with_aspect(aspect_ratio);
         tr.x *= if matches!(self.kind, NoteKind::Hold { .. }) {
             1.
         } else {
@@ -183,7 +258,7 @@ impl Note {
         tr.y += base;
         let mut scale = self.object.scale.now_with_def(1.0, 1.0);
         scale.x *= ctrl_obj.size.now_opt().unwrap_or(1.0);
-        if res.info.note_uniform_scale {
+        if note_uniform_scale {
             scale.y *= ctrl_obj.size.now_opt().unwrap_or(1.0);
         } else {
             scale.y = 1.0;
@@ -192,15 +267,29 @@ impl Note {
     }
 
     pub fn render(&self, res: &mut Resource, config: &mut RenderConfig, bpm_list: &mut BpmList) {
+        let frame = RenderFrame::new(res);
+        self.render_prepared(
+            &mut NoteRenderContext {
+                frame: &frame,
+                model_stack: vec![*res.model_stack.last().unwrap()],
+                note_buffer: &res.note_buffer,
+            },
+            config,
+            bpm_list,
+        );
+    }
+
+    pub(crate) fn render_prepared(&self, res: &mut NoteRenderContext, config: &mut RenderConfig, bpm_list: &mut BpmList) -> bool {
         if matches!(self.judge, JudgeStatus::Judged) && !matches!(self.kind, NoteKind::Hold { .. }) {
-            return;
+            return false;
         }
+        let bpm_queried = config.appear_before.is_finite();
         if config.appear_before.is_finite() {
             // TODO optimize
             let beat = bpm_list.beat(self.time);
             let time = bpm_list.time_beats(beat - config.appear_before);
             if time > res.time {
-                return;
+                return bpm_queried;
             }
         }
         let scale = (if res.config.double_hint && self.multiple_hint {
@@ -237,7 +326,7 @@ impl Note {
             && (((res.time - FADEOUT_TIME >= self.time || self.fake && res.time >= self.time) && !matches!(self.kind, NoteKind::Hold { .. }))
                 || (self.time > res.time && cover_base <= -0.001))
         {
-            return;
+            return bpm_queried;
         }
         let order = self.kind.order();
         let style = if res.config.double_hint && self.multiple_hint {
@@ -252,23 +341,23 @@ impl Note {
         } else {
             1.
         };
-        let draw = |res: &mut Resource, tex: Texture2D| {
+        let draw = |res: &mut NoteRenderContext, tex: &SafeTexture| {
             let mut color = color;
             if !config.draw_below {
                 let alpha = (self.time - res.time).min(0.) / FADEOUT_TIME + 1.;
                 color.a *= if self.fake && res.time >= self.time { 0. } else { alpha as f32 };
             }
             color.a *= mod_alpha as f32;
-            res.with_model(self.now_transform(res, ctrl_obj, base as f32, config.incline_sin), |res| {
+            res.with_model(self.render_transform(res.aspect_ratio, res.info.note_uniform_scale, ctrl_obj, base as f32, config.incline_sin), |res| {
                 draw_center(res, tex, order, scale, color);
             });
         };
         match self.kind {
             NoteKind::Click => {
-                draw(res, *style.click);
+                draw(res, &style.click);
             }
             NoteKind::Hold { end_time, end_height } => {
-                res.with_model(self.now_transform(res, ctrl_obj, 0., 0.), |res| {
+                res.with_model(self.render_transform(res.aspect_ratio, res.info.note_uniform_scale, ctrl_obj, 0., 0.), |res| {
                     let style = if res.config.double_hint && self.multiple_hint {
                         &res.res_pack.note_style_mh
                     } else {
@@ -293,7 +382,7 @@ impl Note {
                     // TODO (end_height - height) is not always total height
                     draw_tex(
                         res,
-                        **(if res.res_pack.info.hold_repeat {
+                        (if res.res_pack.info.hold_repeat {
                             style.hold_body.as_ref().unwrap()
                         } else {
                             tex
@@ -324,7 +413,7 @@ impl Note {
                         let hf = vec2(scale, r.h / r.w * scale * ratio);
                         draw_tex(
                             res,
-                            **tex,
+                            tex,
                             order,
                             -scale,
                             bottom - if res.res_pack.info.hold_compact { hf.y } else { hf.y * 2. },
@@ -342,7 +431,7 @@ impl Note {
                     let hf = vec2(scale, r.h / r.w * scale * ratio);
                     draw_tex(
                         res,
-                        **tex,
+                        tex,
                         order,
                         -scale,
                         top - if res.res_pack.info.hold_compact { hf.y } else { 0. },
@@ -357,12 +446,13 @@ impl Note {
                 });
             }
             NoteKind::Flick => {
-                draw(res, *style.flick);
+                draw(res, &style.flick);
             }
             NoteKind::Drag => {
-                draw(res, *style.drag);
+                draw(res, &style.drag);
             }
         }
+        bpm_queried
     }
 }
 
@@ -377,14 +467,20 @@ impl BadNote {
         if res.time > self.time + BAD_TIME {
             return false;
         }
-        res.with_model(self.matrix, |res| {
+        let frame = RenderFrame::new(res);
+        let mut context = NoteRenderContext {
+            frame: &frame,
+            model_stack: vec![*res.model_stack.last().unwrap()],
+            note_buffer: &res.note_buffer,
+        };
+        context.with_model(self.matrix, |res| {
             let style = &res.res_pack.note_style;
             draw_center(
                 res,
                 match &self.kind {
-                    NoteKind::Click => *style.click,
-                    NoteKind::Drag => *style.drag,
-                    NoteKind::Flick => *style.flick,
+                    NoteKind::Click => &style.click,
+                    NoteKind::Drag => &style.drag,
+                    NoteKind::Flick => &style.flick,
                     _ => unreachable!(),
                 },
                 self.kind.order(),

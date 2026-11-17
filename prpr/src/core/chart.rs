@@ -1,10 +1,39 @@
+use super::{line::LineRenderBuffer, note::RenderFrame};
 use super::{BpmList, Effect, JudgeLine, JudgeLineKind, Matrix, Resource, UIElement, Vector};
 use crate::{core::Object, fs::FileSystem, judge::JudgeStatus, ui::Ui};
 use anyhow::{Context, Result};
 use macroquad::prelude::*;
 use nalgebra::Rotation2;
+#[cfg(not(target_arch = "wasm32"))]
+use once_cell::sync::Lazy;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 use sasa::AudioClip;
 use std::{cell::RefCell, collections::HashMap};
+
+// Share one bounded pool between animation updates and CPU render preparation.
+// GPU handles, Resource effects and submission stay on the main thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static RENDER_POOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
+    let threads = std::env::var("PRPR_RENDER_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+        .unwrap_or_else(|| num_cpus::get_physical().clamp(1, 8));
+    let builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|id| format!("chart-render-{id}"));
+    let participate =
+        std::env::var("PRPR_RENDER_MAIN_THREAD").map_or(true, |value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+    if participate { builder.use_current_thread() } else { builder }
+        .build()
+        .expect("failed to create chart render pool")
+});
+
+#[cfg(not(target_arch = "wasm32"))]
+static PARALLEL_UPDATE: Lazy<bool> = Lazy::new(|| {
+    std::env::var("PRPR_PARALLEL_UPDATE").map_or(true, |value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+});
 
 #[derive(Default)]
 pub struct ChartExtra {
@@ -38,6 +67,7 @@ pub struct Chart {
     pub attach_ui: [Option<usize>; 7],
 
     pub hitsounds: HitSoundMap,
+    render_buffers: RefCell<Vec<LineRenderBuffer>>,
 }
 
 impl Chart {
@@ -65,6 +95,7 @@ impl Chart {
             attach_ui,
 
             hitsounds,
+            render_buffers: RefCell::new(Vec::new()),
         }
     }
 
@@ -126,14 +157,31 @@ impl Chart {
     }
 
     pub fn update(&mut self, res: &mut Resource) {
-        for line in &mut self.lines {
-            line.object.set_time(res.time);
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel = *PARALLEL_UPDATE
+            && RENDER_POOL.current_num_threads() > 1
+            && (self.lines.len() >= 16 || self.lines.iter().map(JudgeLine::pending_updates).sum::<usize>() >= 1024);
+        #[cfg(target_arch = "wasm32")]
+        let parallel = false;
+        let time = res.time;
+        if parallel {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut tasks: Vec<_> = self.lines.iter_mut().map(JudgeLine::update_task).collect();
+                RENDER_POOL.install(|| {
+                    tasks.par_iter_mut().with_max_len(1).for_each(|task| task.prepare(time, true));
+                });
+            }
+        } else {
+            for line in &mut self.lines {
+                line.update_task().prepare(time, false);
+            }
         }
         // TODO optimize
         let trs = self.lines.iter().map(|it| it.now_transform(res, &self.lines)).collect::<Vec<_>>();
         let rotations = self.lines.iter().map(|it| it.fetch_rot(&self.lines)).collect::<Vec<_>>();
         for ((line, tr), rot) in self.lines.iter_mut().zip(trs).zip(rotations) {
-            line.update(res, tr, rot);
+            line.finish_update(res, tr, rot);
         }
         for effect in &mut self.extra.effects {
             effect.update(res);
@@ -160,10 +208,41 @@ impl Chart {
                 video.render(res.time, res.aspect_ratio, WHITE);
             }
         }
+        let mut buffers = self.render_buffers.borrow_mut();
+        buffers.resize_with(self.order.len(), LineRenderBuffer::default);
+        let mut guard = self.bpm_list.borrow_mut();
+        #[cfg(not(target_arch = "wasm32"))]
+        let parallel = RENDER_POOL.current_num_threads() > 1 && self.order.len() > 1 && guard.supports_parallel_queries();
+        #[cfg(target_arch = "wasm32")]
+        let parallel = false;
+        if parallel {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let frame = RenderFrame::new(res);
+                let tasks: Vec<_> = self.order.iter().map(|&id| self.lines[id].render_task(res, &self.lines)).collect();
+                let bpm_list: &BpmList = &guard;
+                let settings = &self.settings;
+                let buffer_slice = buffers.as_mut_slice();
+                RENDER_POOL.install(|| {
+                    tasks
+                        .par_iter()
+                        .zip(buffer_slice.par_iter_mut())
+                        .with_max_len(1)
+                        .for_each(|(task, buffer)| {
+                            task.prepare(buffer, &frame, bpm_list, settings);
+                        });
+                });
+            }
+        }
         res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
-            let mut guard = self.bpm_list.borrow_mut();
-            for id in &self.order {
-                self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
+            for (index, &id) in self.order.iter().enumerate() {
+                if !parallel {
+                    let frame = RenderFrame::new(res);
+                    self.lines[id]
+                        .render_task(res, &self.lines)
+                        .prepare(&mut buffers[index], &frame, &guard, &self.settings);
+                }
+                self.lines[id].render_prepared(ui, res, &self.lines, &mut guard, &self.settings, id, &buffers[index]);
             }
             drop(guard);
             res.note_buffer.borrow_mut().draw_all();

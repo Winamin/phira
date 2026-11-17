@@ -311,7 +311,7 @@ fn render_about(ui: &mut Ui, mut r: Rect, icon: &SafeTexture) -> (f32, f32) {
     let ct = r.center();
     let s = 0.1;
     let ir = Rect::new(ct.x - s, r.y + 0.05, s * 2., s * 2.);
-    ui.fill_path(&ir.rounded(0.02), (**icon, ir));
+    ui.fill_path(&ir.rounded(0.02), ((**icon).clone(), ir));
 
     let staff = &*STAFF_LIST;
     let text = tl!(
@@ -514,6 +514,7 @@ impl GeneralList {
             return Ok(Some(true));
         }
 
+
         if self.cache_btn.touch(touch, t) {
             fs::remove_dir_all(dir::cache()?)?;
             self.update_cache_size()?;
@@ -619,7 +620,7 @@ impl GeneralList {
             let rt = render_title(ui, tl!("item-lang"), None);
             let w = 0.06;
             let r = Rect::new(rt + 0.01, (ITEM_HEIGHT - w) / 2., w, w);
-            ui.fill_rect(r, (*self.icon_lang, r));
+            ui.fill_rect(r, ((*self.icon_lang).clone(), r));
             self.lang_btn.render(ui, rr, t);
         }
 
@@ -628,6 +629,7 @@ impl GeneralList {
             render_title(ui, tl!("item-fullscreen"), None);
             render_switch(ui, rr, t, &mut self.fullscreen_btn, config.fullscreen_mode);
         }
+
 
         // HYKB builds still restore the session and run the anti-addiction
         // check while offline, so their subtitle must not claim that all

@@ -8,7 +8,7 @@ use glyph_brush::{
     BrushAction, BrushError, FontId, GlyphBrush, GlyphBrushBuilder, GlyphCruncher, HorizontalAlign, Layout, Section, SectionGlyph, Text,
 };
 use macroquad::{
-    miniquad::{Texture, TextureParams},
+    miniquad::{TextureParams},
     prelude::*,
 };
 use once_cell::sync::Lazy;
@@ -251,12 +251,7 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
     }
 }
 
-static TEXTURE_DIM: Lazy<u32> = Lazy::new(|| unsafe {
-    use miniquad::gl::*;
-    let mut size = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mut size);
-    (size as u32).min(2048)
-});
+static TEXTURE_DIM: Lazy<u32> = Lazy::new(|| 2048);
 
 #[derive(Clone)]
 struct MyVertex {
@@ -302,14 +297,15 @@ impl TextPainter {
 
     fn new_cache_texture(dim: (u32, u32)) -> Texture2D {
         debug!("creating cache texture: {}x{}", dim.0, dim.1);
-        Texture2D::from_miniquad_texture(Texture::new_render_texture(
-            unsafe { get_internal_gl() }.quad_context,
+        Texture2D::from_miniquad_texture_owned(unsafe { get_internal_gl() }.quad_context.new_render_texture(
             TextureParams {
                 width: dim.0,
                 height: dim.1,
-                filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
                 format: miniquad::TextureFormat::RGBA8,
                 wrap: miniquad::TextureWrap::Clamp,
+                ..Default::default()
             },
         ))
     }
@@ -327,23 +323,18 @@ impl TextPainter {
                         get_internal_gl().flush();
                         flushed = true;
                     }
-                    use miniquad::gl::*;
-                    glBindTexture(GL_TEXTURE_2D, self.cache_texture.raw_miniquad_texture_handle().gl_internal_id());
                     self.data_buffer.clear();
                     self.data_buffer.reserve(tex_data.len() * 4);
                     for alpha in tex_data {
                         self.data_buffer.extend_from_slice(&[255, 255, 255, *alpha]);
                     }
-                    glTexSubImage2D(
-                        GL_TEXTURE_2D,
-                        0,
+                    get_internal_gl().quad_context.texture_update_part(
+                        self.cache_texture.raw_miniquad_id(),
                         rect.min[0] as _,
                         rect.min[1] as _,
                         rect.width() as _,
                         rect.height() as _,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        self.data_buffer.as_ptr() as _,
+                        &self.data_buffer,
                     );
                 },
                 |vertex| {
@@ -364,7 +355,6 @@ impl TextPainter {
                         unsafe { get_internal_gl() }.flush();
                         flushed = true;
                     }
-                    self.cache_texture.delete();
                     self.cache_texture = Self::new_cache_texture(suggested);
                     self.brush.resize_texture(suggested.0, suggested.1);
                 }
@@ -389,7 +379,7 @@ impl TextPainter {
 
     fn redraw(&self, tr: Matrix) {
         let gl = unsafe { get_internal_gl() }.quad_gl;
-        gl.texture(Some(self.cache_texture));
+        gl.texture(Some(&self.cache_texture));
         for vertices in self.vertices_buffer.chunks_exact(4) {
             let vertices = [
                 self.transform(&vertices[0], tr),
@@ -404,6 +394,6 @@ impl TextPainter {
 
 impl Drop for TextPainter {
     fn drop(&mut self) {
-        crate::ext::queue_texture_deletion(self.cache_texture);
+        crate::ext::queue_texture_deletion(self.cache_texture.clone());
     }
 }

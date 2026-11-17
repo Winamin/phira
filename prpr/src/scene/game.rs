@@ -1,5 +1,6 @@
 #![allow(unused)]
 
+
 prpr_l10n::tl_file!("game");
 
 use super::{
@@ -11,7 +12,7 @@ use super::{
 use crate::{
     bin::BinaryReader,
     config::{Config, Mods},
-    core::{copy_fbo, BadNote, Chart, ChartExtra, Effect, Point, Resource, UIElement, Vector, PGR_FONT},
+    core::{BadNote, Chart, ChartExtra, Effect, Point, Resource, UIElement, Vector, PGR_FONT},
     ext::{parse_time, screen_aspect, semi_white, RectExt, SafeTexture, ScaleType},
     fs::FileSystem,
     info::{ChartFormat, ChartInfo},
@@ -562,7 +563,7 @@ impl GameScene {
             let w = 0.05;
             let no_retry = self.mode == GameMode::NoRetry;
             draw_texture_ex(
-                *res.icon_back,
+                &*res.icon_back,
                 -s * 3. - w,
                 -s + o,
                 c,
@@ -573,9 +574,9 @@ impl GameScene {
             );
             let r = Rect::new(0., o, 0., 0.).feather(s);
             let disabled_color = semi_white(res.alpha * 0.4);
-            ui.fill_rect(r, (*res.icon_retry, r.feather(0.02), ScaleType::Fit, if no_retry { disabled_color } else { c }));
+            ui.fill_rect(r, ((*res.icon_retry).clone(), r.feather(0.02), ScaleType::Fit, if no_retry { disabled_color } else { c }));
             draw_texture_ex(
-                *res.icon_resume,
+                &*res.icon_resume,
                 s + w,
                 -s + o,
                 if self.dead { disabled_color } else { c },
@@ -1155,6 +1156,9 @@ impl Scene for GameScene {
         if res.update_size(ui.viewport) || self.mode == GameMode::View {
             set_camera(&res.camera);
         }
+        if let Some(target) = &mut res.chart_target {
+            target.begin_frame();
+        }
 
         let msaa = res.config.sample_count > 1;
 
@@ -1162,16 +1166,16 @@ impl Scene for GameScene {
             .chart_target
             .as_ref()
             .map(|it| if msaa { it.input() } else { it.output() })
-            .or(res.camera.render_target);
+            .or((res.camera.render_target).clone());
         push_camera_state();
         set_camera(&Camera2D {
             zoom: vec2(1., -asp),
             viewport: if res.chart_target.is_some() { None } else { Some(ui.viewport) },
-            render_target: chart_onto,
+            render_target: chart_onto.clone(),
             ..Default::default()
         });
         clear_background(BLACK);
-        draw_background(*res.background);
+        draw_background((*res.background).clone());
         pop_camera_state();
 
         let chart_target_vp = if res.chart_target.is_some() {
@@ -1180,7 +1184,7 @@ impl Scene for GameScene {
         } else {
             res.camera.viewport
         };
-        self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass));
+        self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass.raw_miniquad_id()));
         self.gl.quad_gl.viewport(chart_target_vp);
 
         let h = 1. / res.aspect_ratio;
@@ -1191,8 +1195,8 @@ impl Scene for GameScene {
         self.gl.quad_gl.render_pass(
             res.chart_target
                 .as_ref()
-                .map(|it| it.output().render_pass)
-                .or_else(|| res.camera.render_pass()),
+                .map(|it| it.output().render_pass.raw_miniquad_id())
+                .or_else(|| res.camera.render_pass().map(|p| p.raw_miniquad_id())),
         );
 
         self.bad_notes.retain(|dummy| dummy.render(res));
@@ -1209,7 +1213,7 @@ impl Scene for GameScene {
             self.gl.quad_gl.viewport(None);
             set_camera(&Camera2D {
                 zoom: vec2(1., -screen_aspect()),
-                render_target: self.res.chart_target.as_ref().map(|it| it.output()).or(self.res.camera.render_target),
+                render_target: self.res.chart_target.as_ref().map(|it| it.output()).or_else(|| self.res.camera.render_target.clone()),
                 ..Default::default()
             });
             self.tweak_offset(ui, Self::interactive(&self.res, &self.state));
@@ -1235,12 +1239,12 @@ impl Scene for GameScene {
                 self.gl.quad_gl.viewport(None);
                 set_camera(&Camera2D {
                     zoom: vec2(1., asp),
-                    render_target: self.res.camera.render_target,
+                    render_target: (self.res.camera.render_target).clone(),
                     viewport: Some(ui.viewport),
                     ..Default::default()
                 });
                 draw_texture_ex(
-                    target.output().texture,
+                    &target.output().texture,
                     -1.,
                     -ui.top,
                     WHITE,

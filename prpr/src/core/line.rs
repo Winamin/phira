@@ -1,12 +1,18 @@
 use super::{chart::ChartSettings, object::CtrlObject, Anim, AnimFloat, BpmList, Matrix, Note, Object, Point, RenderConfig, Resource, Vector};
+use super::{
+    note::{NoteRenderContext, RenderFrame},
+    resource::NoteBuffer,
+};
 use crate::{
     ext::{get_viewport, NotNanExt, SafeTexture},
     judge::JudgeStatus,
     ui::Ui,
 };
 use macroquad::prelude::*;
-use miniquad::{RenderPass, Texture, TextureParams, TextureWrap};
+use macroquad::texture::{render_target, RenderTarget};
 use nalgebra::Rotation2;
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 
@@ -79,7 +85,7 @@ pub enum JudgeLineKind {
     Texture(SafeTexture, String),
     TextureGif(Anim<f32>, GifFrames, String),
     Text(Anim<String>),
-    Paint(Anim<f32>, RefCell<(Option<RenderPass>, bool)>),
+    Paint(Anim<f32>, RefCell<(Option<RenderTarget>, bool)>),
 }
 
 #[derive(Clone)]
@@ -157,15 +163,178 @@ pub struct JudgeLine {
     pub cache: JudgeLineCache,
 }
 
+/// A worker only borrows animation data. In particular it cannot access the
+/// line's textures, paint render pass, RefCell controls or Resource effects.
+pub(crate) struct LineUpdateTask<'a> {
+    object: &'a mut Object,
+    notes: &'a mut [Note],
+    active: &'a [u32],
+}
+
+pub(crate) struct LineRenderTask<'a> {
+    notes: &'a [Note],
+    cache: &'a JudgeLineCache,
+    ctrl: CtrlObject,
+    model: Matrix,
+    alpha: f32,
+    line_height: f64,
+    show_below: bool,
+    incline_sin: f32,
+}
+
+#[derive(Default)]
+pub(crate) struct LineRenderBuffer {
+    notes: RefCell<NoteBuffer>,
+    ctrl: CtrlObject,
+    bpm: BpmList,
+    bpm_queried: bool,
+}
+
+impl LineRenderTask<'_> {
+    pub(crate) fn prepare(&self, buffer: &mut LineRenderBuffer, frame: &RenderFrame, bpm: &BpmList, settings: &ChartSettings) {
+        buffer.notes.borrow_mut().clear();
+        buffer.ctrl = self.ctrl.clone();
+        buffer.bpm = bpm.clone();
+        buffer.bpm_queried = false;
+        let mut context = NoteRenderContext {
+            frame,
+            model_stack: vec![self.model],
+            note_buffer: &buffer.notes,
+        };
+        let mut config = RenderConfig {
+            settings,
+            ctrl_obj: &mut buffer.ctrl,
+            line_height: self.line_height,
+            appear_before: f64::INFINITY,
+            draw_below: self.show_below,
+            incline_sin: self.incline_sin,
+        };
+        if self.alpha < 0.0 {
+            if !settings.pe_alpha_extension {
+                return;
+            }
+            let w = (-self.alpha).floor() as u32;
+            match w {
+                1 => return,
+                2 => config.draw_below = false,
+                w if (100..1000).contains(&w) => config.appear_before = (w as f64 - 100.) / 10.,
+                w if (1000..2000).contains(&w) => {}
+                _ => {}
+            }
+        }
+        // Preserve the original inversion and min/max expression order.
+        let screen_to_world = |point| self.model.try_inverse().unwrap().transform_point(&point);
+        let (vw, vh) = (1.1, 1.);
+        let p = [
+            screen_to_world(Point::new(-vw, -vh)),
+            screen_to_world(Point::new(-vw, vh)),
+            screen_to_world(Point::new(vw, -vh)),
+            screen_to_world(Point::new(vw, vh)),
+        ];
+        let height_above = p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * frame.aspect_ratio;
+        let height_below = -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * frame.aspect_ratio;
+        let agg = frame.config.aggressive;
+        for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| it.above) {
+            buffer.bpm_queried |= note.render_prepared(&mut context, &mut config, &mut buffer.bpm);
+        }
+        for index in &self.cache.above_indices {
+            let speed = self.notes[*index].speed;
+            let limit = height_above as f64 / speed;
+            for note in self.notes[*index..].iter() {
+                if !note.above || speed != note.speed {
+                    break;
+                }
+                if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
+                    break;
+                }
+                buffer.bpm_queried |= note.render_prepared(&mut context, &mut config, &mut buffer.bpm);
+            }
+        }
+        context.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |context| {
+            for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| !it.above) {
+                buffer.bpm_queried |= note.render_prepared(context, &mut config, &mut buffer.bpm);
+            }
+            for index in &self.cache.below_indices {
+                let speed = self.notes[*index].speed;
+                let limit = height_below as f64 / speed;
+                for note in self.notes[*index..].iter() {
+                    if speed != note.speed {
+                        break;
+                    }
+                    if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
+                        break;
+                    }
+                    buffer.bpm_queried |= note.render_prepared(context, &mut config, &mut buffer.bpm);
+                }
+            }
+        });
+    }
+}
+
+impl LineUpdateTask<'_> {
+    pub(crate) fn prepare(&mut self, time: f64, parallel: bool) {
+        self.object.set_time(time);
+        self.prepare_notes(time, parallel);
+    }
+
+    fn prepare_notes(&mut self, time: f64, parallel: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if parallel && self.active.len() >= 1024 {
+            // Active IDs are sorted and retain never changes their order.
+            // Split disjoint spans rather than sharing mutable notes with jobs.
+            let mut spans = Vec::with_capacity(self.active.len().div_ceil(128));
+            let mut remaining = &mut *self.notes;
+            let mut offset = 0;
+            for ids in self.active.chunks(128) {
+                let end = *ids.last().unwrap() as usize + 1;
+                let (span, rest) = remaining.split_at_mut(end - offset);
+                spans.push((span, ids, offset));
+                remaining = rest;
+                offset = end;
+            }
+            spans.par_iter_mut().with_max_len(1).for_each(|(span, ids, offset)| {
+                for &id in *ids {
+                    span[id as usize - *offset].object.set_time(time);
+                }
+            });
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = parallel;
+        for &id in self.active {
+            self.notes[id as usize].object.set_time(time);
+        }
+    }
+}
+
 impl JudgeLine {
+    pub(crate) fn pending_updates(&self) -> usize {
+        self.cache.update_order.len()
+    }
+
+    pub(crate) fn update_task(&mut self) -> LineUpdateTask<'_> {
+        LineUpdateTask {
+            object: &mut self.object,
+            notes: &mut self.notes,
+            active: &self.cache.update_order,
+        }
+    }
+
     pub fn update(&mut self, res: &mut Resource, tr: Matrix, parent_rot: f32) {
+        self.update_task().prepare_notes(res.time, false);
+        self.finish_update(res, tr, parent_rot);
+    }
+
+    // Keep the original line/note traversal here, including Hold deadlines,
+    // control-curve cursors, particle RNG and effects for newly dead notes.
+    pub(crate) fn finish_update(&mut self, res: &mut Resource, tr: Matrix, parent_rot: f32) {
         // self.object.set_time(res.time); // this is done by chart, chart has to calculate transform for us
         self.height.set_time(res.time);
         let line_height = self.height.now();
         let mut ctrl_obj = self.ctrl_obj.borrow_mut();
         self.cache.update_order.retain(|id| {
             let note = &mut self.notes[*id as usize];
-            note.update(res, parent_rot, &tr, &mut ctrl_obj, line_height as f64);
+            note.update_effects(res, parent_rot, &tr, &mut ctrl_obj, line_height as f64);
             !note.dead()
         });
         drop(ctrl_obj);
@@ -233,7 +402,46 @@ impl JudgeLine {
             .append_translation(&self.fetch_pos(res, lines))
     }
 
+    pub(crate) fn render_task<'a>(&'a self, res: &Resource, lines: &[JudgeLine]) -> LineRenderTask<'a> {
+        LineRenderTask {
+            notes: &self.notes,
+            cache: &self.cache,
+            ctrl: self.ctrl_obj.borrow().clone(),
+            model: res.model_stack.last().unwrap() * self.now_transform(res, lines),
+            alpha: self.object.alpha.now_opt().unwrap_or(1.0) * res.alpha,
+            line_height: self.height.now() as f64,
+            show_below: self.show_below,
+            incline_sin: self.incline.now_opt().map(|it| it.to_radians().sin()).unwrap_or_default(),
+        }
+    }
+
     pub fn render(&self, ui: &mut Ui, res: &mut Resource, lines: &[JudgeLine], bpm_list: &mut BpmList, settings: &ChartSettings, id: usize) {
+        self.render_inner(ui, res, lines, bpm_list, settings, id, None);
+    }
+
+    pub(crate) fn render_prepared(
+        &self,
+        ui: &mut Ui,
+        res: &mut Resource,
+        lines: &[JudgeLine],
+        bpm_list: &mut BpmList,
+        settings: &ChartSettings,
+        id: usize,
+        buffer: &LineRenderBuffer,
+    ) {
+        self.render_inner(ui, res, lines, bpm_list, settings, id, Some(buffer));
+    }
+
+    fn render_inner(
+        &self,
+        ui: &mut Ui,
+        res: &mut Resource,
+        lines: &[JudgeLine],
+        bpm_list: &mut BpmList,
+        settings: &ChartSettings,
+        id: usize,
+        buffer: Option<&LineRenderBuffer>,
+    ) {
         let alpha = self.object.alpha.now_opt().unwrap_or(1.0) * res.alpha;
         let color = self.color.now_opt();
         let line_scaled = (self.object.scale.1.now() - 1.).abs() > 1e-4;
@@ -259,7 +467,7 @@ impl JudgeLine {
                         }
                         let hf = vec2(texture.width(), texture.height());
                         draw_texture_ex(
-                            **texture,
+                            &**texture,
                             -hf.x / 2.,
                             -hf.y / 2.,
                             color,
@@ -277,7 +485,7 @@ impl JudgeLine {
                         color.a = alpha.max(0.0);
                         let hf = vec2(frame.width(), frame.height());
                         draw_texture_ex(
-                            **frame,
+                            &**frame,
                             -hf.x / 2.,
                             -hf.y / 2.,
                             color,
@@ -302,20 +510,8 @@ impl JudgeLine {
                         let mut gl = unsafe { get_internal_gl() };
                         let mut guard = state.borrow_mut();
                         let vp = get_viewport();
-                        let pass = *guard.0.get_or_insert_with(|| {
-                            let ctx = &mut gl.quad_context;
-                            let tex = Texture::new_render_texture(
-                                ctx,
-                                TextureParams {
-                                    width: vp.2 as _,
-                                    height: vp.3 as _,
-                                    format: miniquad::TextureFormat::RGBA8,
-                                    filter: FilterMode::Linear,
-                                    wrap: TextureWrap::Clamp,
-                                },
-                            );
-                            RenderPass::new(ctx, tex, None)
-                        });
+                        let pass = guard.0.get_or_insert_with(|| render_target(vp.2 as _, vp.3 as _))
+                            .render_pass.raw_miniquad_id();
                         gl.flush();
                         let old_pass = gl.quad_gl.get_active_render_pass();
                         gl.quad_gl.render_pass(Some(pass));
@@ -339,11 +535,10 @@ impl JudgeLine {
             if let JudgeLineKind::Paint(_, state) = &self.kind {
                 let guard = state.borrow_mut();
                 if guard.1 {
-                    let ctx = unsafe { get_internal_gl() }.quad_context;
-                    let tex = guard.0.as_ref().unwrap().texture(ctx);
+                    let tex = &guard.0.as_ref().unwrap().texture;
                     let top = 1. / res.aspect_ratio;
                     draw_texture_ex(
-                        Texture2D::from_miniquad_texture(tex),
+                        tex,
                         -1.,
                         -top,
                         WHITE,
@@ -353,6 +548,14 @@ impl JudgeLine {
                         },
                     );
                 }
+            }
+            if let Some(buffer) = buffer {
+                res.note_buffer.borrow_mut().append(&buffer.notes.borrow());
+                *self.ctrl_obj.borrow_mut() = buffer.ctrl.clone();
+                if buffer.bpm_queried {
+                    *bpm_list = buffer.bpm.clone();
+                }
+                return;
             }
             let mut config = RenderConfig {
                 settings,

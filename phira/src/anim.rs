@@ -1,12 +1,12 @@
 use prpr::core::{easing_from, StaticTween, TweenFunction, Tweenable};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct Anim<T: Tweenable> {
     pub from: T,
     pub to: T,
     pub start_time: f32,
     pub end_time: f32,
-    pub interpolator: Rc<dyn TweenFunction>,
+    pub interpolator: Arc<dyn TweenFunction>,
 }
 
 impl<T: Tweenable + Default> Default for Anim<T> {
@@ -22,7 +22,7 @@ impl<T: Tweenable> Anim<T> {
             to: init,
             start_time: f32::NEG_INFINITY,
             end_time: 1e-3,
-            interpolator: StaticTween::get_rc(easing_from(prpr::core::TweenMajor::Cubic, prpr::core::TweenMinor::Out)),
+            interpolator: StaticTween::get_arc(easing_from(prpr::core::TweenMajor::Cubic, prpr::core::TweenMinor::Out)),
         }
     }
 

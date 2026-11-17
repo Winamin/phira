@@ -18,6 +18,8 @@ mod mp;
 mod page;
 mod popup;
 mod rate;
+#[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
+mod rendering;
 mod resource;
 mod scene;
 mod tabs;
@@ -222,6 +224,7 @@ async fn the_main() -> Result<()> {
 
     let dir = dir::root()?;
     log::register_with_dir(std::path::Path::new(&dir).join("logs"));
+    info!(backend = ?unsafe { get_internal_gl() }.quad_context.info().backend, "rendering backend");
     let mut data: Data = std::fs::read_to_string(format!("{dir}/data.json"))
         .map_err(anyhow::Error::new)
         .and_then(|s| Ok(serde_json::from_str(&s)?))
@@ -241,10 +244,7 @@ async fn the_main() -> Result<()> {
         rx
     };
 
-    unsafe { get_internal_gl() }
-        .quad_context
-        .display_mut()
-        .set_pause_resume_listener(on_pause_resume);
+    macroquad::window::set_pause_resume_listener(on_pause_resume);
     once_cell::sync::Lazy::force(&prpr::ext::BLACK_TEXTURE);
 
     let pgr_font = FontArc::try_from_vec(load_file("phigros.ttf").await?)?;
@@ -365,13 +365,14 @@ fn build_global_window_conf() -> Conf {
         big: *include_bytes!("../icon/big"),
     });
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(any(target_os = "windows", target_os = "linux"), not(target_env = "ohos")))]
     {
-        conf.fullscreen = dir::root()
-            .ok()
-            .and_then(|r| std::fs::read_to_string(std::path::Path::new(&r).join("data.json")).ok())
-            .and_then(|s| serde_json::from_str::<Data>(&s).ok())
-            .is_some_and(|d| d.config.fullscreen_mode);
+        let config = rendering::startup_config();
+        conf.platform.rendering_backend = rendering::backend(&config);
+        #[cfg(target_os = "windows")]
+        {
+            conf.fullscreen = config.fullscreen_mode;
+        }
     }
 
     conf

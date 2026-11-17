@@ -62,8 +62,11 @@ pub struct BatchedCurve {
 
 impl BatchedCurve {
     fn get(&self, t: f32) -> f32 {
-        let t_scaled = t * self.points.len() as f32;
-        let previous_ix = (t_scaled as usize).min(self.points.len() - 1);
+        if self.points.is_empty() {
+            return 1.0;
+        }
+        let t_scaled = t.clamp(0.0, 1.0) * (self.points.len() - 1) as f32;
+        let previous_ix = t_scaled as usize;
         let next_ix = (previous_ix + 1).min(self.points.len() - 1);
         let previous = self.points[previous_ix];
         let next = self.points[next_ix];
@@ -219,7 +222,7 @@ pub enum ParticleShape {
 }
 
 impl ParticleShape {
-    fn build_bindings(&self, ctx: &mut miniquad::Context, positions_vertex_buffer: Buffer, texture: Option<Texture2D>) -> Bindings {
+    fn build_bindings(&self, ctx: &mut miniquad::Context, positions_vertex_buffer: BufferId, texture: Option<Texture2D>) -> Bindings {
         let (geometry_vertex_buffer, index_buffer) = match self {
             ParticleShape::Rectangle { aspect_ratio } => {
                 #[rustfmt::skip]
@@ -231,13 +234,13 @@ impl ParticleShape {
                     -1.0 * aspect_ratio,  1.0, 0.0,   0.0, 1.0,  1.0, 1.0, 1.0, 1.0,
                 ];
 
-                let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, vertices);
+                let vertex_buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(vertices));
 
                 #[rustfmt::skip]
                 let indices: &[u16] = &[
                     0, 1, 2, 0, 2, 3
                 ];
-                let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, indices);
+                let index_buffer = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(indices));
 
                 (vertex_buffer, index_buffer)
             }
@@ -257,13 +260,13 @@ impl ParticleShape {
                     }
                 }
 
-                let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, &vertices);
-                let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, &indices);
+                let vertex_buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(&vertices));
+                let index_buffer = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(&indices));
                 (vertex_buffer, index_buffer)
             }
             ParticleShape::CustomMesh { vertices, indices } => {
-                let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, vertices);
-                let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, indices);
+                let vertex_buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(vertices));
+                let index_buffer = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(indices));
                 (vertex_buffer, index_buffer)
             }
         };
@@ -272,7 +275,7 @@ impl ParticleShape {
             vertex_buffers: vec![geometry_vertex_buffer, positions_vertex_buffer],
             index_buffer,
             images: vec![
-                texture.map_or_else(|| Texture::from_rgba8(ctx, 1, 1, &[255, 255, 255, 255]), |texture| texture.raw_miniquad_texture_handle())
+                texture.map_or_else(|| ctx.new_texture_from_rgba8( 1, 1, &[255, 255, 255, 255]), |texture| texture.raw_miniquad_id())
             ],
         }
     }
@@ -322,16 +325,19 @@ pub struct AtlasConfig {
 
 impl AtlasConfig {
     pub fn new<T: std::ops::RangeBounds<u16>>(n: u16, m: u16, range: T) -> AtlasConfig {
+        let count = n as u32 * m as u32;
+        assert!(n != 0 && m != 0 && count <= u16::MAX as u32, "Invalid particle atlas dimensions");
         let start_index = match range.start_bound() {
             std::ops::Bound::Unbounded => 0,
             std::ops::Bound::Included(i) => *i,
-            std::ops::Bound::Excluded(i) => i + 1,
+            std::ops::Bound::Excluded(i) => i.checked_add(1).expect("Invalid particle atlas range"),
         };
         let end_index = match range.end_bound() {
-            std::ops::Bound::Unbounded => n * m,
-            std::ops::Bound::Included(i) => i - 1,
+            std::ops::Bound::Unbounded => count as u16,
+            std::ops::Bound::Included(i) => i.checked_add(1).expect("Invalid particle atlas range"),
             std::ops::Bound::Excluded(i) => *i,
         };
+        assert!(start_index < end_index && end_index as u32 <= count, "Invalid particle atlas range");
 
         AtlasConfig {
             n,
@@ -400,8 +406,10 @@ struct CpuParticle {
 
 pub struct Emitter {
     pipeline: Pipeline,
+    shader: ShaderId,
+    post_shader: ShaderId,
     bindings: Bindings,
-    post_processing_pass: RenderPass,
+    post_processing_pass: miniquad::RenderPass,
     post_processing_pipeline: Pipeline,
     post_processing_bindings: Bindings,
 
@@ -425,13 +433,15 @@ pub struct Emitter {
 impl Emitter {
     const MAX_PARTICLES: usize = 12000;
 
-    pub fn new(config: EmitterConfig) -> Emitter {
+    pub fn new(mut config: EmitterConfig) -> Emitter {
         let InternalGlContext { quad_context: ctx, .. } = unsafe { get_internal_gl() };
 
-        // empty, dynamic instance-data vertex buffer
-        let positions_vertex_buffer = Buffer::stream(ctx, BufferType::VertexBuffer, Self::MAX_PARTICLES * std::mem::size_of::<GpuParticle>());
+        if config.texture.is_none() { config.texture = Some(Texture2D::from_rgba8(1, 1, &[255; 4])); }
 
-        let bindings = config.shape.build_bindings(ctx, positions_vertex_buffer, config.texture);
+        // empty, dynamic instance-data vertex buffer
+        let positions_vertex_buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Stream, BufferSource::empty::<GpuParticle>(Self::MAX_PARTICLES));
+
+        let bindings = config.shape.build_bindings(ctx, positions_vertex_buffer, config.texture.clone());
 
         let (vertex, fragment) = config
             .material
@@ -448,41 +458,16 @@ impl Emitter {
             let vertex = preprocess_shader(vertex, &config);
             let fragment = preprocess_shader(fragment, &config);
 
-            Shader::new(ctx, &vertex, &fragment, shader::meta()).unwrap()
+            ctx.new_shader(ShaderSource::Glsl { vertex: &vertex, fragment: &fragment }, shader::meta()).unwrap()
         };
 
         let blend_mode = config.blend_mode.blend_state();
-        let pipeline = Pipeline::with_params(
-            ctx,
-            &[
-                BufferLayout::default(),
-                BufferLayout {
-                    step_func: VertexStep::PerInstance,
-                    ..Default::default()
-                },
-            ],
-            &[
-                VertexAttribute::with_buffer("in_attr_pos", VertexFormat::Float3, 0),
-                VertexAttribute::with_buffer("in_attr_uv", VertexFormat::Float2, 0),
-                VertexAttribute::with_buffer("in_attr_color", VertexFormat::Float4, 0),
-                VertexAttribute::with_buffer("in_attr_inst_pos", VertexFormat::Float4, 1),
-                VertexAttribute::with_buffer("in_attr_inst_uv", VertexFormat::Float4, 1),
-                VertexAttribute::with_buffer("in_attr_inst_data", VertexFormat::Float4, 1),
-                VertexAttribute::with_buffer("in_attr_inst_color", VertexFormat::Float4, 1),
-            ],
-            shader,
-            PipelineParams {
-                color_blend: Some(blend_mode),
-                alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
-                ..Default::default()
-            },
-        );
+        let pipeline = particle_pipeline(ctx, shader, blend_mode);
 
         let post_processing_shader =
-            Shader::new(ctx, post_processing_shader::VERTEX, post_processing_shader::FRAGMENT, post_processing_shader::meta()).unwrap();
+            ctx.new_shader(ShaderSource::Glsl { vertex: post_processing_shader::VERTEX, fragment: post_processing_shader::FRAGMENT }, post_processing_shader::meta()).unwrap();
 
-        let post_processing_pipeline = Pipeline::with_params(
-            ctx,
+        let post_processing_pipeline = ctx.new_pipeline(
             &[BufferLayout::default(), BufferLayout::default()],
             &[
                 VertexAttribute::with_buffer("pos", VertexFormat::Float2, 0),
@@ -499,8 +484,7 @@ impl Emitter {
             },
         );
         let post_processing_pass = {
-            let color_img = Texture::new_render_texture(
-                ctx,
+            let color_img = ctx.new_render_texture(
                 TextureParams {
                     width: 320,
                     height: 200,
@@ -508,9 +492,9 @@ impl Emitter {
                     ..Default::default()
                 },
             );
-            color_img.set_filter(ctx, FilterMode::Nearest);
+            ctx.texture_set_filter(color_img, FilterMode::Nearest, MipmapFilterMode::None);
 
-            RenderPass::new(ctx, color_img, None)
+            ctx.new_render_pass(color_img, None)
         };
 
         let post_processing_bindings = {
@@ -523,17 +507,17 @@ impl Emitter {
                 -1.0,  1.0,    0.0, 1.0,
             ];
 
-            let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, vertices);
+            let vertex_buffer = ctx.new_buffer(BufferType::VertexBuffer, BufferUsage::Immutable, BufferSource::slice(vertices));
 
             #[rustfmt::skip]
             let indices: &[u16] = &[
                 0, 1, 2, 0, 2, 3
             ];
-            let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, indices);
+            let index_buffer = ctx.new_buffer(BufferType::IndexBuffer, BufferUsage::Immutable, BufferSource::slice(indices));
             Bindings {
                 vertex_buffers: vec![vertex_buffer],
                 index_buffer,
-                images: vec![post_processing_pass.texture(ctx)],
+                images: vec![ctx.render_pass_texture(post_processing_pass)],
             }
         };
 
@@ -544,6 +528,8 @@ impl Emitter {
             post_processing_pipeline,
             post_processing_bindings,
             config,
+            shader,
+            post_shader: post_processing_shader,
             pipeline,
             bindings,
             position: vec2(0.0, 0.0),
@@ -565,7 +551,7 @@ impl Emitter {
     }
 
     fn emit_particle(&mut self, offset: Vec2) {
-        if self.gpu_particles.len() == Self::MAX_PARTICLES {
+        if self.gpu_particles.len() >= Self::MAX_PARTICLES {
             return;
         }
         let offset = offset + self.config.emission_shape.gen_random_point();
@@ -620,10 +606,12 @@ impl Emitter {
 
     fn update(&mut self, ctx: &mut Context, dt: f32) {
         if self.mesh_dirty {
+            ctx.delete_buffer(self.bindings.vertex_buffers[0]);
+            ctx.delete_buffer(self.bindings.index_buffer);
             self.bindings = self
                 .config
                 .shape
-                .build_bindings(ctx, self.bindings.vertex_buffers[1], self.config.texture);
+                .build_bindings(ctx, self.bindings.vertex_buffers[1], self.config.texture.clone());
             self.mesh_dirty = false;
         }
         if self.config.emitting {
@@ -659,6 +647,7 @@ impl Emitter {
         }
 
         for (gpu, cpu) in self.gpu_particles.iter_mut().zip(&mut self.cpu_counterpart) {
+            let progress = if cpu.lifetime > 0.0 { (cpu.lived / cpu.lifetime).clamp(0.0, 1.0) } else { 1.0 };
             // TODO: this is not quite the way to apply acceleration, this is not
             // fps independent and just wrong
             cpu.velocity += cpu.velocity * self.config.linear_accel * dt;
@@ -666,7 +655,7 @@ impl Emitter {
             cpu.angular_velocity *= 1.0 - self.config.angular_damping;
 
             gpu.color = {
-                let t = cpu.lived / cpu.lifetime;
+                let t = progress;
                 if t < 0.5 {
                     let t = t * 2.;
                     self.config.colors_curve.start.to_vec() * (1.0 - t) + self.config.colors_curve.mid.to_vec() * t
@@ -678,20 +667,19 @@ impl Emitter {
             gpu.color *= cpu.color.to_vec();
             gpu.pos += vec4(cpu.velocity.x, cpu.velocity.y, cpu.angular_velocity, 0.0) * dt;
 
-            gpu.pos.w = cpu.initial_size * self.batched_size_curve.as_ref().map_or(1.0, |curve| curve.get(cpu.lived / cpu.lifetime));
+            gpu.pos.w = cpu.initial_size * self.batched_size_curve.as_ref().map_or(1.0, |curve| curve.get(progress));
 
-            if cpu.lifetime != 0.0 {
-                gpu.data.y = cpu.lived / cpu.lifetime;
-            }
+            gpu.data.y = progress;
 
             //cpu.lived = f32::min(cpu.lived + dt, cpu.lifetime);
             cpu.lived += dt;
             cpu.velocity += self.config.gravity * dt;
 
             if let Some(atlas) = &self.config.atlas {
-                if cpu.lifetime != 0.0 {
-                    cpu.frame = (cpu.lived / cpu.lifetime * (atlas.end_index - atlas.start_index) as f32) as u16 + atlas.start_index;
-                }
+                let progress = if cpu.lifetime > 0.0 { (cpu.lived / cpu.lifetime).clamp(0.0, 1.0) } else { 1.0 };
+                let frames = atlas.end_index - atlas.start_index;
+                cpu.frame = (progress * frames as f32) as u16;
+                cpu.frame = cpu.frame.min(frames - 1) + atlas.start_index;
 
                 let x = cpu.frame % atlas.n;
                 let y = cpu.frame / atlas.n;
@@ -706,7 +694,7 @@ impl Emitter {
             // second if clause is just for the case when lifetime was changed in the editor
             // normally particle lifetime is always less or equal config lifetime
             if self.cpu_counterpart[i].lived >= self.cpu_counterpart[i].lifetime || self.cpu_counterpart[i].lived > self.config.lifetime {
-                if self.cpu_counterpart[i].lived != self.cpu_counterpart[i].lifetime {
+                if !self.config.one_shot {
                     self.particles_spawned -= 1;
                 }
                 self.gpu_particles.swap_remove(i);
@@ -714,49 +702,50 @@ impl Emitter {
             }
         }
 
-        self.bindings.vertex_buffers[1].update(ctx, &self.gpu_particles[..]);
+        ctx.buffer_update(self.bindings.vertex_buffers[1], BufferSource::slice(&self.gpu_particles));
     }
 
     /// Immediately emit N particles, ignoring "emitting" and "amount" params of EmitterConfig
     pub fn emit(&mut self, pos: Vec2, n: usize) {
         for _ in 0..n {
             self.emit_particle(pos);
-            self.particles_spawned += 1;
         }
     }
 
     fn perform_render_pass(&mut self, quad_gl: &QuadGl, ctx: &mut Context) {
         ctx.apply_bindings(&self.bindings);
-        ctx.apply_uniforms(&shader::Uniforms {
+        ctx.apply_uniforms(UniformsSource::table(&shader::Uniforms {
             mvp: quad_gl.get_projection_matrix(),
             emitter_position: vec3(self.position.x, self.position.y, 0.0),
             local_coords: if self.config.local_coords { 1.0 } else { 0.0 },
-        });
+        }));
 
-        ctx.draw(0, self.bindings.index_buffer.size() as i32 / std::mem::size_of::<u16>() as i32, self.gpu_particles.len() as i32);
+        let count = ctx.buffer_size(self.bindings.index_buffer) as i32 / 2;
+        ctx.draw(0, count, self.gpu_particles.len() as i32);
     }
 
     pub fn setup_render_pass(&mut self, quad_gl: &QuadGl, ctx: &mut Context) {
         if self.config.blend_mode != self.blend_mode {
-            self.pipeline.set_blend(ctx, Some(self.config.blend_mode.blend_state()));
+            ctx.delete_pipeline(self.pipeline);
+            self.pipeline = particle_pipeline(ctx, self.shader, self.config.blend_mode.blend_state());
             self.blend_mode = self.config.blend_mode;
         }
 
         if self.config.post_processing.is_none() {
             let pass = quad_gl.get_active_render_pass();
             if let Some(pass) = pass {
-                ctx.begin_pass(pass, PassAction::Nothing);
+                ctx.begin_pass(Some(pass), PassAction::Nothing);
             } else {
                 ctx.begin_default_pass(PassAction::Nothing);
             }
         } else {
-            ctx.begin_pass(self.post_processing_pass, PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
+            ctx.begin_pass(Some(self.post_processing_pass), PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
         };
 
         ctx.apply_pipeline(&self.pipeline);
         // This is made
         let (x, y, w, h) = quad_gl
-            .get_viewport()
+            .get_viewport_raw()
             .unwrap_or_else(|| (0, 0, screen_width() as _, screen_height() as _));
         ctx.apply_viewport(x, y, w, h);
     }
@@ -767,14 +756,14 @@ impl Emitter {
         if self.config.post_processing.is_some() {
             let pass = quad_gl.get_active_render_pass();
             if let Some(pass) = pass {
-                ctx.begin_pass(pass, PassAction::Nothing);
+                ctx.begin_pass(Some(pass), PassAction::Nothing);
             } else {
                 ctx.begin_default_pass(PassAction::Nothing);
             }
 
             ctx.apply_pipeline(&self.post_processing_pipeline);
             let (x, y, w, h) = quad_gl
-                .get_viewport()
+                .get_viewport_raw()
                 .unwrap_or_else(|| (0, 0, screen_width() as _, screen_height() as _));
             ctx.apply_viewport(x, y, w, h);
 
@@ -883,5 +872,51 @@ mod post_processing_shader {
             images: vec!["tex".to_string()],
             uniforms: UniformBlockLayout { uniforms: vec![] },
         }
+    }
+}
+
+fn particle_pipeline(ctx: &mut Context, shader: ShaderId, blend_mode: BlendState) -> Pipeline {
+    ctx.new_pipeline(
+            &[
+                BufferLayout::default(),
+                BufferLayout {
+                    step_func: VertexStep::PerInstance,
+                    ..Default::default()
+                },
+            ],
+            &[
+                VertexAttribute::with_buffer("in_attr_pos", VertexFormat::Float3, 0),
+                VertexAttribute::with_buffer("in_attr_uv", VertexFormat::Float2, 0),
+                VertexAttribute::with_buffer("in_attr_color", VertexFormat::Float4, 0),
+                VertexAttribute::with_buffer("in_attr_inst_pos", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("in_attr_inst_uv", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("in_attr_inst_data", VertexFormat::Float4, 1),
+                VertexAttribute::with_buffer("in_attr_inst_color", VertexFormat::Float4, 1),
+            ],
+            shader,
+            PipelineParams {
+                color_blend: Some(blend_mode),
+                alpha_blend: Some(BlendState::new(Equation::Add, BlendFactor::Zero, BlendFactor::One)),
+                ..Default::default()
+            },
+        )
+}
+
+impl Drop for Emitter {
+    fn drop(&mut self) {
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        let ctx = gl.quad_context;
+        ctx.delete_render_pass(self.post_processing_pass);
+        ctx.delete_texture(self.post_processing_bindings.images[0]);
+        for &buffer in self.bindings.vertex_buffers.iter().chain(self.post_processing_bindings.vertex_buffers.iter()) {
+            ctx.delete_buffer(buffer);
+        }
+        ctx.delete_buffer(self.bindings.index_buffer);
+        ctx.delete_buffer(self.post_processing_bindings.index_buffer);
+        ctx.delete_pipeline(self.pipeline);
+        ctx.delete_pipeline(self.post_processing_pipeline);
+        ctx.delete_shader(self.shader);
+        ctx.delete_shader(self.post_shader);
     }
 }

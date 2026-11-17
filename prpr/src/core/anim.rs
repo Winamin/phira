@@ -1,11 +1,11 @@
 use super::{StaticTween, TweenFunction, TweenId, Tweenable, Vector};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Keyframe<T> {
     pub time: f64,
     pub value: T,
-    pub tween: Rc<dyn TweenFunction>,
+    pub tween: Arc<dyn TweenFunction>,
 }
 
 impl<T> Keyframe<T> {
@@ -13,7 +13,7 @@ impl<T> Keyframe<T> {
         Self {
             time,
             value,
-            tween: StaticTween::get_rc(tween),
+            tween: StaticTween::get_arc(tween),
         }
     }
 }

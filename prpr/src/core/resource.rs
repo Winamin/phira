@@ -9,8 +9,8 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use macroquad::prelude::*;
 use miniquad::{
-    gl::{GLuint, GL_LINEAR},
-    Texture, TextureWrap,
+    gl::GL_LINEAR,
+    TextureId, TextureWrap,
 };
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
@@ -92,7 +92,7 @@ pub struct ResPackInfo {
 
 fn parse_color_guess_alpha(c: u32) -> Color {
     if c > 0xffffff {
-        Color::from_hex_argb(c)
+        Color::from_rgba((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8)
     } else {
         Color::from_hex_rgb(c)
     }
@@ -246,7 +246,7 @@ impl ResourcePack {
                     &pixels.bytes[(atlas.0 as usize * width as usize * 4)..(pixels.bytes.len() - atlas.1 as usize * width as usize * 4)],
                 );
                 let context = unsafe { get_internal_gl() }.quad_context;
-                res.raw_miniquad_texture_handle().set_wrap(context, TextureWrap::Repeat);
+                context.texture_set_wrap(res.raw_miniquad_id(), TextureWrap::Repeat, TextureWrap::Repeat);
                 style.hold_body = Some(res.into());
             }
             get_body(&mut note_style);
@@ -320,7 +320,7 @@ impl ParticleEmitter {
             scale: res_pack.info.hit_fx_scale,
             emitter: Emitter::new(EmitterConfig {
                 local_coords: false,
-                texture: Some(*res_pack.hit_fx),
+                texture: Some((*res_pack.hit_fx).clone()),
                 lifetime: res_pack.info.hit_fx_duration,
                 lifetime_randomness: 0.0,
                 initial_rotation_randomness: 0.0,
@@ -371,33 +371,64 @@ impl ParticleEmitter {
     }
 }
 
-type NoteBufferMap = BTreeMap<(i8, GLuint), Vec<(Vec<Vertex>, Vec<u16>)>>;
+type NoteBufferMap = BTreeMap<(i8, u64), (TextureId, Vec<Vertex>)>;
 
 #[derive(Default)]
 pub struct NoteBuffer(NoteBufferMap);
 
 impl NoteBuffer {
-    pub fn push(&mut self, key: (i8, GLuint), vertices: [Vertex; 4]) {
-        let meshes = self.0.entry(key).or_default();
-        if meshes.last().is_none_or(|it| it.0.len() + 4 > MAX_SIZE * 4) {
-            meshes.push(Default::default());
+    #[cfg(test)]
+    pub(crate) fn test_vertices(&self) -> Vec<((i8, u64), Vertex)> {
+        self.0
+            .iter()
+            .flat_map(|(key, (_, vertices))| vertices.iter().map(|vertex| (*key, *vertex)))
+            .collect()
+    }
+
+    pub fn push(&mut self, key: (i8, u64), texture: TextureId, vertices: [Vertex; 4]) {
+        self.0.entry(key).or_insert_with(|| (texture, Vec::new())).1.extend_from_slice(&vertices);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for (_, vertices) in self.0.values_mut() {
+            vertices.clear();
         }
-        let last = meshes.last_mut().unwrap();
-        let i = last.0.len() as u16;
-        last.0.extend_from_slice(&vertices);
-        last.1.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
+    }
+
+    /// Merge prepared lines in chart order, retaining the original order
+    /// inside each (note kind, texture) bucket and its draw-call boundaries.
+    pub(crate) fn append(&mut self, other: &Self) {
+        for (key, (texture, vertices)) in &other.0 {
+            if !vertices.is_empty() {
+                self.0.entry(*key).or_insert_with(|| (*texture, Vec::new())).1.extend_from_slice(vertices);
+            }
+        }
     }
 
     pub fn draw_all(&mut self) {
+        static INDICES: once_cell::sync::Lazy<Vec<u16>> = once_cell::sync::Lazy::new(|| {
+            (0..MAX_SIZE as u16)
+                .flat_map(|quad| {
+                    let i = quad * 4;
+                    [i, i + 1, i + 2, i, i + 2, i + 3]
+                })
+                .collect()
+        });
         let mut gl = unsafe { get_internal_gl() };
         gl.flush();
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for ((_, tex_id), meshes) in std::mem::take(&mut self.0).into_iter() {
-            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(tex_id, miniquad::TextureFormat::RGBA8) })));
-            for mesh in meshes {
-                gl.geometry(&mesh.0, &mesh.1);
+        for (_, (tex_id, vertices)) in &mut self.0 {
+            if vertices.is_empty() {
+                continue;
             }
+            // miniquad's texture IDs identify the active backend's resources;
+            // no OpenGL calls are made when rebuilding this handle.
+            gl.texture(Some(&Texture2D::from_miniquad_texture(*tex_id)));
+            for chunk in vertices.chunks(MAX_SIZE * 4) {
+                gl.geometry(chunk, &INDICES[..chunk.len() / 4 * 6]);
+            }
+            vertices.clear();
         }
     }
 }
@@ -524,7 +555,9 @@ impl Resource {
 
         let no_effect = config.disable_effect || has_no_effect;
 
-        macroquad::window::gl_set_drawcall_buffer_capacity(MAX_SIZE * 4, MAX_SIZE * 6);
+        // UI tessellation shares these buffers with the note renderer. Keep
+        // macroquad's normal capacity; MAX_SIZE only limits NoteBuffer chunks.
+        macroquad::window::gl_set_drawcall_buffer_capacity(10_000, 5_000);
         Ok(Self {
             config,
             info,

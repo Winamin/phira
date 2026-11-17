@@ -41,10 +41,10 @@ mod object;
 pub use object::{CtrlObject, Object};
 
 mod render;
-pub use render::{copy_fbo, internal_id, MSRenderTarget};
+pub use render::MSRenderTarget;
 
 mod resource;
-pub use resource::{NoteStyle, ParticleEmitter, ResPackInfo, Resource, ResourcePack, BUFFER_SIZE, DPI_VALUE};
+pub use resource::{NoteStyle, ParticleEmitter, ResPackInfo, Resource, ResourcePack, BUFFER_SIZE, DPI_VALUE, MAX_SIZE};
 
 mod smooth;
 pub use smooth::Smooth;
@@ -100,7 +100,7 @@ impl Triple {
     }
 }
 
-#[derive(Default)] // the default is a dummy
+#[derive(Clone, Default)] // the default is a dummy
 pub struct BpmList {
     /// (beats, time, bpm)
     /// time in seconds
@@ -110,6 +110,13 @@ pub struct BpmList {
 }
 
 impl BpmList {
+    // On ordered BPM ranges the cursor only accelerates lookup. Malformed
+    // ranges can depend on traversal history and must retain serial queries.
+    pub(crate) fn supports_parallel_queries(&self) -> bool {
+        self.elements.iter().all(|&(beats, time, bpm)| beats.is_finite() && time.is_finite() && bpm.is_finite() && bpm > 0.0)
+            && self.elements.windows(2).all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1)
+    }
+
     /// Create a new BpmList from a list of (beats, bpm) pairs
     ///
     /// Basically just calculate the time for each pair(key frame)

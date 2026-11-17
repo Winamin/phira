@@ -1,6 +1,6 @@
 use macroquad::prelude::{vec2, Color, Rect, Vec2};
 use once_cell::sync::Lazy;
-use std::{any::Any, ops::Range, rc::Rc};
+use std::{any::Any, ops::Range, sync::Arc};
 
 pub type TweenId = u8;
 
@@ -113,9 +113,9 @@ pub static TWEEN_FUNCTIONS: [fn(f32) -> f32; 33] = [
 ];
 
 thread_local! {
-    static TWEEN_FUNCTION_RCS: Lazy<Vec<Rc<dyn TweenFunction>>> = Lazy::new(|| {
+    static TWEEN_FUNCTION_ARCS: Lazy<Vec<Arc<dyn TweenFunction>>> = Lazy::new(|| {
         (0..33)
-            .map(|it| -> Rc<dyn TweenFunction> { Rc::new(StaticTween(it)) })
+            .map(|it| -> Arc<dyn TweenFunction> { Arc::new(StaticTween(it)) })
             .collect()
     });
 }
@@ -267,14 +267,14 @@ pub static INT_TWEEN_FUNCTIONS:[fn(f32) -> f32; 33] =[
 ];
 
 thread_local! {
-    static INT_TWEEN_FUNCTION_RCS: Lazy<Vec<Rc<dyn TweenFunction>>> = Lazy::new(|| {
+    static INT_TWEEN_FUNCTION_ARCS: Lazy<Vec<Arc<dyn TweenFunction>>> = Lazy::new(|| {
         (0..33)
-            .map(|it| -> Rc<dyn TweenFunction> { Rc::new(IntStaticTween(it)) })
+            .map(|it| -> Arc<dyn TweenFunction> { Arc::new(IntStaticTween(it)) })
             .collect()
     });
 }
 
-pub trait TweenFunction {
+pub trait TweenFunction: Send + Sync {
     fn y(&self, x: f32) -> f32;
     fn as_any(&self) -> &dyn Any;
 
@@ -301,8 +301,8 @@ impl TweenFunction for StaticTween {
 }
 
 impl StaticTween {
-    pub fn get_rc(tween: TweenId) -> Rc<dyn TweenFunction> {
-        TWEEN_FUNCTION_RCS.with(|rcs| Rc::clone(&rcs[tween as usize]))
+    pub fn get_arc(tween: TweenId) -> Arc<dyn TweenFunction> {
+        TWEEN_FUNCTION_ARCS.with(|rcs| Arc::clone(&rcs[tween as usize]))
     }
 }
 
@@ -318,8 +318,8 @@ impl TweenFunction for IntStaticTween {
 }
 
 impl IntStaticTween {
-    pub fn get_rc(tween: TweenId) -> Rc<dyn TweenFunction> {
-        INT_TWEEN_FUNCTION_RCS.with(|rcs| Rc::clone(&rcs[tween as usize]))
+    pub fn get_arc(tween: TweenId) -> Arc<dyn TweenFunction> {
+        INT_TWEEN_FUNCTION_ARCS.with(|rcs| Arc::clone(&rcs[tween as usize]))
     }
 }
 
@@ -381,10 +381,10 @@ impl ClampedTween {
     }
 }
 
-pub struct GeneralIntTween(Rc<dyn TweenFunction>);
+pub struct GeneralIntTween(Arc<dyn TweenFunction>);
 
 impl GeneralIntTween {
-    pub fn new(tween: Rc<dyn TweenFunction>) -> Self {
+    pub fn new(tween: Arc<dyn TweenFunction>) -> Self {
         Self(tween)
     }
 }

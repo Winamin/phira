@@ -1,6 +1,7 @@
 //! Scene management module.
 #![allow(unused_macros)]
 
+
 prpr_l10n::tl_file!("scene" ttl);
 
 mod ending;
@@ -363,7 +364,7 @@ pub trait RenderTargetChooser {
 }
 impl RenderTargetChooser for Option<RenderTarget> {
     fn choose(&mut self) -> Option<RenderTarget> {
-        *self
+        self.clone()
     }
 }
 impl<F: FnMut() -> Option<RenderTarget>> RenderTargetChooser for F {

@@ -2,7 +2,7 @@ use super::RPE_TWEEN_MAP;
 use anyhow::{Context, Result};
 use macroquad::prelude::{Color, Vec2};
 use serde::Deserialize;
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 use super::L10N_LOCAL;
 #[cfg(feature = "video")]
@@ -67,9 +67,9 @@ impl<V> ExtAnim<V> {
                         tween: {
                             let tween = RPE_TWEEN_MAP.get(e.easing_type.max(1) as usize).copied().unwrap_or(RPE_TWEEN_MAP[0]);
                             if e.easing_left.abs() < EPS as f32 && (e.easing_right - 1.0).abs() < EPS as f32 {
-                                StaticTween::get_rc(tween)
+                                StaticTween::get_arc(tween)
                             } else {
-                                Rc::new(ClampedTween::new(tween, e.easing_left..e.easing_right))
+                                Arc::new(ClampedTween::new(tween, e.easing_left..e.easing_right))
                             }
                         },
                     });

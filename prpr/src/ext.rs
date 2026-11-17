@@ -12,7 +12,9 @@ use lyon::{
     path::{builder::BorderRadii, Path, Winding},
 };
 use macroquad::prelude::*;
-use miniquad::{gl::GLenum, BlendFactor, BlendState, BlendValue, CompareFunc, Equation, PrimitiveType, StencilFaceState, StencilOp, StencilState};
+use miniquad::{
+    gl::GLenum, BlendFactor, BlendState, BlendValue, CompareFunc, Equation, MipmapFilterMode, PrimitiveType, StencilFaceState, StencilOp, StencilState,
+};
 use once_cell::sync::Lazy;
 use ordered_float::{FloatCore, NotNan};
 use sasa::AudioManager;
@@ -95,7 +97,7 @@ static PENDING_TEXTURE_DELETIONS: Lazy<Mutex<Vec<Texture2D>>> = Lazy::new(|| Mut
 pub fn flush_pending_texture_deletions() {
     let textures = std::mem::take(&mut *PENDING_TEXTURE_DELETIONS.lock().unwrap());
     for texture in textures {
-        texture.delete();
+        drop(texture);
     }
 }
 
@@ -105,41 +107,49 @@ pub fn queue_texture_deletion(texture: Texture2D) {
     PENDING_TEXTURE_DELETIONS.lock().unwrap().push(texture);
 }
 
-struct SafeTextureInner(Texture2D);
+struct SafeTextureInner(Texture2D, miniquad::TextureId, (f32, f32), u64);
+static NEXT_TEXTURE_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 impl Drop for SafeTextureInner {
     fn drop(&mut self) {
-        queue_texture_deletion(self.0);
+        queue_texture_deletion(self.0.clone());
     }
 }
 
 pub struct SafeTexture(Arc<SafeTextureInner>);
 impl SafeTexture {
+    // CPU render preparation runs on worker threads. Cache immutable metadata
+    // here so it never accesses macroquad's rendering-thread context.
+    pub fn width(&self) -> f32 { self.0.2.0 }
+    pub fn height(&self) -> f32 { self.0.2.1 }
+    pub fn raw_miniquad_id(&self) -> miniquad::TextureId { self.0.1 }
+    pub(crate) fn batch_key(&self) -> u64 { self.0.3 }
+
     pub fn into_inner(self) -> Texture2D {
-        let arc = self.0;
-        let res = arc.0;
-        std::mem::forget(arc);
-        res
+        self.0.0.clone()
     }
 
     pub fn with_mipmap(self) -> Self {
-        let id = self.0 .0.raw_miniquad_texture_handle().gl_internal_id();
-        unsafe {
-            use miniquad::gl::*;
-            glBindTexture(GL_TEXTURE_2D, id);
-            glGenerateMipmap(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR as _);
-        }
-        self
+        let ctx = unsafe { get_internal_gl() }.quad_context;
+        let id = self.raw_miniquad_id();
+        let mut params = ctx.texture_params(id);
+        let mut bytes = vec![0; params.format.size(params.width, params.height) as usize];
+        ctx.texture_read_pixels(id, &mut bytes);
+        params.allocate_mipmaps = true;
+        params.min_filter = FilterMode::Linear;
+        params.mag_filter = FilterMode::Linear;
+        params.mipmap_filter = MipmapFilterMode::Linear;
+        let id = ctx.new_texture(miniquad::TextureAccess::Static,
+            miniquad::TextureSource::Bytes(&bytes), params);
+        ctx.texture_generate_mipmaps(id);
+        Texture2D::from_miniquad_texture_owned(id).into()
     }
 
     pub fn with_filter(self, filter: GLenum) -> Self {
-        let id = self.0 .0.raw_miniquad_texture_handle().gl_internal_id();
-        unsafe {
-            use miniquad::gl::*;
-            glBindTexture(GL_TEXTURE_2D, id);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter as _);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter as _);
-        }
+        self.0 .0.set_filter(if filter == miniquad::gl::GL_NEAREST {
+            FilterMode::Nearest
+        } else {
+            FilterMode::Linear
+        });
         self
     }
 }
@@ -167,7 +177,10 @@ impl Eq for SafeTexture {}
 
 impl From<Texture2D> for SafeTexture {
     fn from(tex: Texture2D) -> Self {
-        Self(Arc::new(SafeTextureInner(tex)))
+        let id = tex.raw_miniquad_id();
+        let size = (tex.width(), tex.height());
+        let key = NEXT_TEXTURE_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::new(SafeTextureInner(tex, id, size, key)))
     }
 }
 
@@ -193,13 +206,14 @@ pub fn nalgebra_to_glm(mat: &Matrix) -> Mat4 {
 
 pub fn get_viewport() -> (i32, i32, i32, i32) {
     let gl = unsafe { get_internal_gl() };
-    gl.quad_gl.get_viewport().unwrap_or_else(|| {
+    gl.quad_gl.get_viewport_raw().unwrap_or_else(|| {
         let (w, h) = gl
             .quad_gl
             .get_active_render_pass()
             .map(|it| {
-                let tex = it.texture(gl.quad_context);
-                (tex.width as i32, tex.height as i32)
+                let tex = gl.quad_context.render_pass_texture(it);
+                let (w,h) = gl.quad_context.texture_size(tex);
+                (w as i32, h as i32)
             })
             .unwrap_or_else(|| (screen_width() as _, screen_height() as _));
         (0, 0, w, h)
@@ -252,7 +266,7 @@ pub fn draw_image(tex: Texture2D, rect: Rect, scale_type: ScaleType) {
     let source = source_of_image(&tex, rect, scale_type);
     let (w, h) = (tex.width(), tex.height());
     draw_texture_ex(
-        tex,
+        &tex,
         rect.x,
         rect.y,
         WHITE,
@@ -281,7 +295,7 @@ pub fn draw_parallelogram_ex(rect: Rect, texture: Option<(Texture2D, Rect)>, top
     ];
     let v = if let Some((tex, tex_rect)) = texture {
         let lt = tex_rect.h * tex.height() * PARALLELOGRAM_SLOPE / tex.width();
-        gl.texture(Some(tex));
+        gl.texture(Some(&tex));
         [
             Vertex::new(p[0].x, p[0].y, 0., tex_rect.x + lt, tex_rect.y, top),
             Vertex::new(p[1].x, p[1].y, 0., tex_rect.right(), tex_rect.y, top),
@@ -411,6 +425,7 @@ pub fn screen_aspect() -> f32 {
     let vp = get_viewport();
     vp.2 as f32 / vp.3 as f32
 }
+
 // This function is used to create in-game audio manager
 pub fn create_audio_manger(config: &Config) -> Result<AudioManager> {
     #[cfg(target_os = "android")]
@@ -448,8 +463,7 @@ pub fn make_pipeline(write_color: bool, pass_op: StencilOp, test_func: CompareFu
     } = unsafe { get_internal_gl() };
     gl.make_pipeline(
         context,
-        shader::VERTEX,
-        shader::FRAGMENT,
+        miniquad::ShaderSource::Glsl { vertex: shader::VERTEX, fragment: shader::FRAGMENT },
         PipelineParams {
             color_write: (write_color, write_color, write_color, write_color),
             color_blend: Some(BlendState::new(

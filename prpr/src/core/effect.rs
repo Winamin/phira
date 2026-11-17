@@ -128,11 +128,9 @@ impl Effect {
             time_range,
             t: f64::NEG_INFINITY,
             defaults,
-            material: load_material(
-                VERTEX_SHADER,
-                shader,
+            material: load_material(miniquad::ShaderSource::Glsl { vertex: VERTEX_SHADER, fragment: shader },
                 MaterialParams {
-                    uniforms: new_uniforms,
+                    uniforms: new_uniforms.into_iter().map(|(n,t)| miniquad::UniformDesc::new(&n,t)).collect(),
                     textures: vec!["screenTexture".to_owned()],
                     ..Default::default()
                 },
@@ -169,26 +167,21 @@ impl Effect {
         let target = res.chart_target.as_mut().unwrap();
         target.swap();
         let tex = target.old().texture;
-        self.material.set_texture("screenTexture", tex);
+        self.material.set_texture("screenTexture", tex.clone());
         let screen_dim = vec2(tex.width(), tex.height());
         self.material.set_uniform("screenSize", screen_dim);
-        gl.quad_gl.render_pass(Some(target.output().render_pass));
+        gl.quad_gl.render_pass(Some(target.output().render_pass.raw_miniquad_id()));
 
         let vp = get_viewport();
         self.material.set_uniform("UVScale", vec2(vp.2 as _, vp.3 as _) / screen_dim);
 
-        gl_use_material(self.material);
+        gl_use_material(&self.material);
         let top = 1. / if self.global { screen_aspect() } else { res.aspect_ratio };
         draw_rectangle(-1., -top, 2., top * 2., WHITE);
         gl_use_default_material();
     }
 }
 
-impl Drop for Effect {
-    fn drop(&mut self) {
-        self.material.delete();
-    }
-}
 
 const VERTEX_SHADER: &str = r#"#version 100
 attribute vec3 position;

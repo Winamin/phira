@@ -187,7 +187,7 @@ impl Scene for UnlockScene {
         let mut cam = ui.camera();
         let asp = -cam.zoom.y;
         let t = tm.now();
-        cam.render_target = self.render_target;
+        cam.render_target = (self.render_target).clone();
         set_camera(&cam);
         clear_background(BLACK);
 
@@ -231,7 +231,7 @@ impl Scene for UnlockScene {
                 } else {
                     let alpha = if t < 0.5 { t as f32 / 0.5 * 0.3 } else { 0.3 };
                     let r = ui.screen_rect();
-                    ui.fill_rect(r, (*self.background, r));
+                    ui.fill_rect(r, ((*self.background).clone(), r));
                     ui.fill_rect(r, semi_black(alpha));
                 }
             }

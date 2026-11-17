@@ -34,6 +34,7 @@ impl MSRenderTarget {
     }
 
     pub fn begin_frame(&mut self) {
+        self.copied_first_output = false;
         if let Some(input) = &self.input {
             if self.output[0].texture != input.texture { self.output.swap(0, 1); }
         }

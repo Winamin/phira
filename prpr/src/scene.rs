@@ -1,6 +1,7 @@
 //! Scene management module.
 #![allow(unused_macros)]
 
+use crate::ext::set_camera;
 
 prpr_l10n::tl_file!("scene" ttl);
 

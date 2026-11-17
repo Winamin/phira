@@ -1,3 +1,4 @@
+use crate::ext::set_camera;
 prpr_l10n::tl_file!("ending");
 
 use super::{draw_background, game::SimpleRecord, loading::UploadFn, NextScene, Scene};

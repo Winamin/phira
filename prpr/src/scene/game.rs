@@ -1,5 +1,6 @@
 #![allow(unused)]
 
+use crate::ext::set_camera;
 
 prpr_l10n::tl_file!("game");
 

@@ -1,3 +1,4 @@
+use crate::ext::set_camera;
 use super::{draw_background, ending::RecordUpdateState, game::GameMode, GameScene, NextScene, Scene};
 use crate::{
     config::Config,

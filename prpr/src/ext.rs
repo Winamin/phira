@@ -426,6 +426,20 @@ pub fn screen_aspect() -> f32 {
     vp.2 as f32 / vp.3 as f32
 }
 
+/// Apply Phira's camera coordinates to macroquad's screen and texture targets.
+/// Phira keeps the same projection when switching targets; macroquad reverses
+/// the screen camera's Y axis, so compensate at this boundary.
+pub fn set_camera(camera: &Camera2D) {
+    let camera = Camera2D {
+        rotation: camera.rotation,
+        zoom: vec2(camera.zoom.x, if camera.render_target.is_none() { -camera.zoom.y } else { camera.zoom.y }),
+        target: camera.target,
+        offset: camera.offset,
+        render_target: camera.render_target.clone(),
+        viewport: camera.viewport,
+    };
+    macroquad::camera::set_camera(&camera);
+}
 // This function is used to create in-game audio manager
 pub fn create_audio_manger(config: &Config) -> Result<AudioManager> {
     #[cfg(target_os = "android")]

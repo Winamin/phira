@@ -1,3 +1,4 @@
+use prpr::ext::set_camera;
 use anyhow::{bail, Context, Result};
 use macroquad::prelude::*;
 use prpr::{

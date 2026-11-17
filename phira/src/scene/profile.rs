@@ -1,3 +1,4 @@
+use prpr::ext::set_camera;
 prpr_l10n::tl_file!("profile");
 
 #[cfg(feature = "hykb")]

@@ -16,7 +16,7 @@ use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     ops::DerefMut,
     path::Path,
     sync::atomic::AtomicU32,
@@ -371,36 +371,60 @@ impl ParticleEmitter {
     }
 }
 
-type NoteBufferMap = BTreeMap<(i8, u64), (TextureId, Vec<Vertex>)>;
+struct NoteBucket {
+    key: (i8, u64),
+    texture: TextureId,
+    vertices: Vec<Vertex>,
+}
 
 #[derive(Default)]
-pub struct NoteBuffer(NoteBufferMap);
+pub struct NoteBuffer(Vec<NoteBucket>);
 
 impl NoteBuffer {
+    #[inline]
+    fn bucket_mut(&mut self, key: (i8, u64), texture: TextureId) -> &mut Vec<Vertex> {
+        let index = match self.0.binary_search_by_key(&key, |bucket| bucket.key) {
+            Ok(index) => index,
+            Err(index) => {
+                self.0.insert(
+                    index,
+                    NoteBucket {
+                        key,
+                        texture,
+                        vertices: Vec::new(),
+                    },
+                );
+                index
+            }
+        };
+        &mut self.0[index].vertices
+    }
+
     #[cfg(test)]
     pub(crate) fn test_vertices(&self) -> Vec<((i8, u64), Vertex)> {
         self.0
             .iter()
-            .flat_map(|(key, (_, vertices))| vertices.iter().map(|vertex| (*key, *vertex)))
+            .flat_map(|bucket| bucket.vertices.iter().map(move |vertex| (bucket.key, *vertex)))
             .collect()
     }
 
     pub fn push(&mut self, key: (i8, u64), texture: TextureId, vertices: [Vertex; 4]) {
-        self.0.entry(key).or_insert_with(|| (texture, Vec::new())).1.extend_from_slice(&vertices);
+        self.bucket_mut(key, texture).extend_from_slice(&vertices);
     }
 
     pub(crate) fn clear(&mut self) {
-        for (_, vertices) in self.0.values_mut() {
-            vertices.clear();
+        for bucket in &mut self.0 {
+            bucket.vertices.clear();
         }
     }
 
     /// Merge prepared lines in chart order, retaining the original order
     /// inside each (note kind, texture) bucket and its draw-call boundaries.
     pub(crate) fn append(&mut self, other: &Self) {
-        for (key, (texture, vertices)) in &other.0 {
-            if !vertices.is_empty() {
-                self.0.entry(*key).or_insert_with(|| (*texture, Vec::new())).1.extend_from_slice(vertices);
+        for bucket in &other.0 {
+            if !bucket.vertices.is_empty() {
+                self.bucket_mut(bucket.key, bucket.texture)
+                    .extend_from_slice(&bucket.vertices);
             }
         }
     }
@@ -418,17 +442,17 @@ impl NoteBuffer {
         gl.flush();
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for (_, (tex_id, vertices)) in &mut self.0 {
-            if vertices.is_empty() {
+        for bucket in &mut self.0 {
+            if bucket.vertices.is_empty() {
                 continue;
             }
             // miniquad's texture IDs identify the active backend's resources;
             // no OpenGL calls are made when rebuilding this handle.
-            gl.texture(Some(&Texture2D::from_miniquad_texture(*tex_id)));
-            for chunk in vertices.chunks(MAX_SIZE * 4) {
+            gl.texture(Some(&Texture2D::from_miniquad_texture(bucket.texture)));
+            for chunk in bucket.vertices.chunks(MAX_SIZE * 4) {
                 gl.geometry(chunk, &INDICES[..chunk.len() / 4 * 6]);
             }
-            vertices.clear();
+            bucket.vertices.clear();
         }
     }
 }

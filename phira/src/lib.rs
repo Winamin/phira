@@ -266,12 +266,24 @@ async fn the_main() -> Result<()> {
     let mut crash_scene = false;
     'app: loop {
         if main.paused() {
-            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let pause_event = rx.recv_timeout(std::time::Duration::from_millis(100));
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let pause_event = rx.try_recv().map_err(|err| match err {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            });
+            match pause_event {
                 Ok(false) => {
                     main.resume()?;
                 }
-                Ok(true) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Desktop restore events run on the rendering thread. Yield
+                    // to its event loop while paused so it can deliver them.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    next_frame().await;
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'app,
             }
         }

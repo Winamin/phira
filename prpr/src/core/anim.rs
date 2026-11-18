@@ -91,14 +91,25 @@ impl<T: Tweenable> Anim<T> {
             self.time = time;
             return;
         }
-        while let Some(kf) = self.keyframes.get(self.cursor + 1) {
-            if kf.time > time {
-                break;
-            }
+        let mut steps = 0;
+        while self.cursor + 1 < self.keyframes.len()
+            && self.keyframes[self.cursor + 1].time <= time
+            && steps < 8
+        {
             self.cursor += 1;
+            steps += 1;
         }
-        while self.cursor != 0 && self.keyframes[self.cursor].time > time {
+        while self.cursor != 0 && self.keyframes[self.cursor].time > time && steps < 8 {
             self.cursor -= 1;
+            steps += 1;
+        }
+        if (self.cursor + 1 < self.keyframes.len() && self.keyframes[self.cursor + 1].time <= time)
+            || (self.cursor != 0 && self.keyframes[self.cursor].time > time)
+        {
+            self.cursor = self
+                .keyframes
+                .partition_point(|kf| kf.time <= time)
+                .saturating_sub(1);
         }
         self.time = time;
         if let Some(next) = &mut self.next {

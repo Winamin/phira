@@ -2168,7 +2168,7 @@ impl Scene for SongScene {
                 Ok(config) => {
                     let path = self.local_path.clone().unwrap();
                     let (tx, rx) = mpsc::sync_channel(1);
-                    std::thread::spawn(move || {
+                    prpr::thread_affinity::spawn_worker(move || {
                         let result = export_inner(path, config.file);
                         if result.is_err() {
                             if let Err(err) = (config.deleter)() {

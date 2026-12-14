@@ -1351,9 +1351,8 @@ pub fn cleanup_audio() {
 }
 
 // This function is used to create UI audio manager.
-#[allow(clippy::blocks_in_conditions)]
 fn build_audio() -> SafeAudio {
-    match {
+    match crate::thread_affinity::with_worker_affinity(|| {
         #[cfg(target_os = "android")]
         {
             use sasa::backend::oboe::*;
@@ -1377,7 +1376,7 @@ fn build_audio() -> SafeAudio {
             use sasa::backend::cpal::*;
             AudioManager::new(CpalBackend::new(CpalSettings::default()))
         }
-    } {
+    }) {
         Ok(manager) => SafeAudio(Some(manager)),
         Err(e) => {
             show_error(e.context(ttl!("audio-backend-init-failed")));

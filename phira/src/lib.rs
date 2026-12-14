@@ -207,6 +207,7 @@ async fn the_main() -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        .on_thread_start(prpr::thread_affinity::worker_thread_start())
         .enable_all()
         .build()
         .unwrap();
@@ -254,6 +255,11 @@ async fn the_main() -> Result<()> {
     let mut painter = TextPainter::new(font.clone(), None);
 
     let mut main = Main::new(Box::new(MainScene::new(font).await?), TimeManager::default(), None).await?;
+    match prpr::thread_affinity::bind_to_last_cpu() {
+        Ok(Some(cpu)) => info!(cpu, "pinned main thread"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "could not pin the main thread"),
+    }
 
     let tm = TimeManager::default();
     let mut fps_time = -1;

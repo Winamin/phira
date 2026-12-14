@@ -10,6 +10,7 @@ pub mod parse;
 pub mod particle;
 pub mod scene;
 pub mod task;
+pub mod thread_affinity;
 pub mod time;
 pub mod ui;
 

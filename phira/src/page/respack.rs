@@ -262,7 +262,7 @@ impl Page for ResPackPage {
                     if let Some(path) = self.export_path.take() {
                         let (tx, rx) = mpsc::channel();
                         self.export_task = Some(rx);
-                        std::thread::spawn(move || {
+                        prpr::thread_affinity::spawn_worker(move || {
                             let result = (|| -> Result<()> {
                                 let mut writer = BufWriter::new(file);
                                 compress_folder(&path, &mut writer)?;

@@ -1096,7 +1096,7 @@ impl DebugList {
                     Ok(config) => {
                         let manager = log::manager();
                         let (tx, rx) = mpsc::sync_channel(1);
-                        std::thread::spawn(move || {
+                        prpr::thread_affinity::spawn_worker(move || {
                             let _ = tx.send(export_logs(config, manager));
                         });
                         self.export_task = Some(rx);

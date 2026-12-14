@@ -1321,7 +1321,7 @@ impl Page for LibraryPage {
                         let (tx, rx) = mpsc::sync_channel(1);
                         let progress = self.export_progress.clone();
                         progress.store(0, Ordering::SeqCst);
-                        std::thread::spawn(move || {
+                        prpr::thread_affinity::spawn_worker(move || {
                             let result = export_inner(paths, config.file, progress);
                             if result.is_err() {
                                 if let Err(err) = (config.deleter)() {

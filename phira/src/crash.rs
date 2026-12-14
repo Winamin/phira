@@ -69,7 +69,7 @@ impl CrashScene {
         let (tx, rx) = mpsc::sync_channel(1);
         // Deflating a week of logs can take seconds; keep it off the frame
         // thread to avoid an Android ANR on the crash screen itself.
-        std::thread::spawn(move || {
+        prpr::thread_affinity::spawn_worker(move || {
             let result = manager
                 .ok_or_else(|| anyhow!("log manager is unavailable"))
                 .and_then(|manager| manager.write_zip(config.file, &details).map_err(Into::into));

@@ -84,8 +84,6 @@ impl OffsetAnalysisPanel {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_analysis(&mut self, chart: &Chart, res: &Resource, info_offset: f32) {
-        use std::thread;
-
         let note_events = extract_note_events(chart);
         let clip = res.music.clone();
         let pcm: Vec<f32> = clip.frames().iter().map(|f| (f.0 + f.1) / 2.0).collect();
@@ -99,7 +97,7 @@ impl OffsetAnalysisPanel {
         let result_slot: Arc<Mutex<Option<AlignResult>>> = Arc::new(Mutex::new(None));
         self.handle = Some(result_slot.clone());
 
-        let _handle = thread::spawn(move || {
+        let _handle = crate::thread_affinity::spawn_worker(move || {
             let superflux = SuperFlux::new(&pcm, sample_rate, 2048, 1024);
             let note = WeightedGaussianNote::new(note_events, 0.02);
             let duration = pcm.len() as f64 / sample_rate as f64;
